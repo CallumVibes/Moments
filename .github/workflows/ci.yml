@@ -13,6 +13,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+      # The build minifies, so it needs its dependencies — this job ran without
+      # them until minification landed, and then failed on a missing terser.
+      - run: npm ci
       # Fails if index.html was hand-edited or is stale relative to src/,
       # if any inline script is invalid JS, or if the CSP no longer pins it.
       - run: npm run check
@@ -25,7 +29,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm install
+          cache: npm
+      # npm ci, not npm install: it installs exactly the lockfile and fails
+      # loudly if the two have drifted, rather than quietly resolving something
+      # else. (The lockfile once recorded playwright as a symlink to a path
+      # that only existed on one machine, which npm install happily tolerated
+      # and CI could not.)
+      - run: npm ci
       - run: npx playwright install --with-deps chromium
       # Spins up two OPRF servers itself, so PIN enrollment and recovery are
       # exercised against real HTTP and real rate limiting.

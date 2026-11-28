@@ -54,6 +54,17 @@ const VAULT_PRF_SALT='moments:vault:prf:v1';
 // tolerate for a once-in-a-while unlock rather than as low as feels snappy.
 const VAULT_PBKDF2_ITERS=600000;
 
+/* OPRF servers that stretch a PIN. TWO independent operators is the security
+   requirement, not a nicety: one operator alone could grind every PIN offline,
+   because it could derive each candidate's locator itself and fetch the blob
+   from a public relay. See src/oprf.js.
+
+   These must be run by different parties. Two endpoints on one provider's
+   infrastructure are one operator wearing two hats, and a PIN is then only as
+   strong as that provider's goodwill. */
+const VAULT_OPRF_SERVERS=MOMENTS_CONFIG.oprfServers;
+function vaultPinAvailable(){ return VAULT_OPRF_SERVERS.length>=2; }
+
 function _vaultRand(n){ const b=new Uint8Array(n); crypto.getRandomValues(b); return b; }
 
 /* ── Factor-independent key material ──
@@ -127,6 +138,109 @@ async function vaultKeysFromPhrase(handle, phrase){
   // user of the app. It is public, not secret — it only has to be unique-ish.
   const root=await vaultPbkdf2(String(phrase), 'moments:phrase:v1:'+h, VAULT_PBKDF2_ITERS);
   return vaultKeysFromRoot(root, 'phrase');
+}
+
+/* ── PIN factor ──
+   The rate-limit tag is the ONLY thing an OPRF server learns about who is
+   asking: an opaque hash of the handle, with a domain separator so it cannot
+   be correlated with anything else derived from the same handle. The server
+   needs something to count attempts against, and this is the least it can be
+   given while still allowing a lockout. */
+async function vaultPinTag(handle){
+  const h=vaultNormalizeHandle(handle);
+  if(!h) throw new Error('handle-required');
+  return bytesToHex(await sha256(strToBytes('moments:oprf:rl:v1:'+h)));
+}
+
+async function vaultKeysFromPin(handle, pin){
+  if(!vaultPinAvailable()) throw new Error('pin-unavailable');
+  const h=vaultNormalizeHandle(handle);
+  const norm=String(pin||'').replace(/\D/g,'');
+  if(norm.length<6) throw new Error('pin-too-short');
+  // The handle goes into the hashed input as well as the tag, so the same PIN
+  // chosen by two people maps to two different curve points and therefore two
+  // unrelated OPRF outputs.
+  const input=await sha256(strToBytes('moments:pin:v1:'+h+':'+norm));
+  const root=await oprfRoot(VAULT_OPRF_SERVERS, await vaultPinTag(h), input);
+  return vaultKeysFromRoot(root, 'pin');
+}
+
+/* A PIN's safety comes from the servers refusing guesses, not from its own
+   entropy — but the handful of PINs that everyone picks would still fall to a
+   few attempts inside any sane rate limit, so block those outright. */
+function vaultPinStrength(pin){
+  const p=String(pin||'').replace(/\D/g,'');
+  if(p.length<6) return { ok:false, why:'Use at least 6 digits.' };
+  if(/^(\d)\1+$/.test(p)) return { ok:false, why:'That is the same digit repeated.' };
+  const asc='01234567890', desc='09876543210';
+  if(asc.includes(p)||desc.includes(p)) return { ok:false, why:'That is a run of consecutive digits.' };
+  if(['123456','654321','111111','000000','123123','121212','112233','696969','159753'].includes(p))
+    return { ok:false, why:'That is one of the most commonly chosen PINs.' };
+  // A repeated short block (e.g. 454545, 123123) is barely better than the block itself.
+  if(/^(\d{2})\1{2}$/.test(p)||/^(\d{3})\1$/.test(p)) return { ok:false, why:'That is a short pattern repeated.' };
+  return { ok:true, why:'' };
+}
+
+/* ── Social factor ──
+   The tag MUST match what the server recomputes from the verified token, or
+   the proof could be paired with someone else's tag. */
+async function vaultSocialTag(issuer, sub){
+  return bytesToHex(await sha256(strToBytes('moments:oprf:social:v1:'+issuer+':'+sub)));
+}
+
+/* `pin` is optional. Without it, the vault is reachable by anyone who can
+   authenticate as this user to the provider — which includes the provider.
+   With it, the provider would additionally have to guess a PIN that the OPRF
+   servers rate-limit. */
+async function vaultKeysFromSocial(ident, pin){
+  if(!vaultPinAvailable()) throw new Error('pin-unavailable');
+  if(!ident || !ident.sub || !ident.idToken || !ident.iss) throw new Error('social-bad-token');
+  const extra=String(pin||'').replace(/\D/g,'');
+  const input=await sha256(strToBytes('moments:social:v1:'+ident.iss+':'+ident.sub+':'+extra));
+  const root=await oprfRoot(VAULT_OPRF_SERVERS, await vaultSocialTag(ident.iss, ident.sub), input, ident.idToken);
+  return vaultKeysFromRoot(root, 'social');
+}
+
+/* ── Two providers: the mode where NO single company can reach the key ──
+   One provider can always mint a token for its own user, so a single-provider
+   vault is reachable by that provider. Binding two independent issuers removes
+   that: each OPRF server is asked under a different provider's tag, and will
+   only answer on a proof matching THAT tag. Google can mint a Google token and
+   satisfy the first; it cannot mint a Microsoft one, so the second never
+   answers, and the root is never formed.
+
+   This is what makes "Google never sees the nsec" true in the strong sense,
+   and it still costs the user nothing to remember — two taps, no secrets.
+
+   Both inputs carry both identities, so neither server can derive the root
+   from what it alone sees, and the pair cannot be split apart. */
+function _socialOrder(a,b){
+  // Fixed order, so the derivation does not depend on which the user taps
+  // first; the key must be identical either way.
+  return (a.iss+':'+a.sub) <= (b.iss+':'+b.sub) ? [a,b] : [b,a];
+}
+async function vaultKeysFromSocialPair(identA, identB, pin){
+  if(VAULT_OPRF_SERVERS.length<2) throw new Error('oprf-no-servers');
+  for(const i of [identA,identB]) if(!i||!i.sub||!i.iss||!i.idToken) throw new Error('social-bad-token');
+  if(identA.iss===identB.iss) throw new Error('social-same-provider');
+  const [x,y]=_socialOrder(identA,identB);
+  const extra=String(pin||'').replace(/\D/g,'');
+  const input=await sha256(strToBytes('moments:social-pair:v1:'+x.iss+':'+x.sub+'|'+y.iss+':'+y.sub+':'+extra));
+  const point=await oprfHashToCurve(OPRF_DOMAIN, input);
+  /* Every leg goes to EVERY configured server. Sending one leg to one server
+     would mean two colluding operators could reconstruct the root; requiring
+     all of them means collusion has to be unanimous. Each (leg, server) pair
+     uses that leg's own provider tag and proof, so a server still only answers
+     for an identity the caller actually proved. */
+  const parts=[];
+  for(const ident of [x,y]){
+    const tag=await vaultSocialTag(ident.iss, ident.sub);
+    for(const url of VAULT_OPRF_SERVERS){
+      parts.push(await oprfEvaluate(url, tag, point, undefined, ident.idToken));
+    }
+  }
+  const root=await sha256(concatBytes(strToBytes(OPRF_DOMAIN+':root:'), ...parts));
+  return vaultKeysFromRoot(root, 'social-pair');
 }
 
 /* A passphrase is the only factor an attacker can guess at, so refuse the ones
@@ -313,7 +427,22 @@ function vaultErrText(err){
   if(m==='vault-publish-failed') return "Couldn't reach the relays to save your backup. Check your connection and try again.";
   if(m==='vault-verify-failed') return "Your backup saved but couldn't be read back, so it isn't trustworthy. Try a recovery code instead.";
   if(m==='code-too-short') return 'That recovery code looks incomplete.';
-  if(m==='handle-required') return 'Enter the handle you chose when you set up your passphrase.';
+  if(m==='handle-required') return 'Enter the handle you chose when you set this up.';
+  if(m==='pin-unavailable') return 'PIN sign-in is not configured on this copy of Moments.';
+  if(m==='pin-too-short') return 'Enter at least 6 digits.';
+  if(m==='oprf-rate-limited') return 'Too many PIN attempts for that handle. Wait a while and try again — this is the limit that keeps a short PIN safe.';
+  if(m==='oprf-unreachable'||m==='oprf-timeout') return "Couldn't reach the PIN servers. Check your connection, or use a recovery code.";
+  if(m==='oprf-server-error'||m==='oprf-bad-response') return 'A PIN server answered incorrectly. Try again, or use a recovery code.';
+  if(m==='oprf-no-servers') return 'This sign-in method needs two independent servers configured.';
+  if(m==='oprf-proof-rejected') return 'That sign-in could not be verified. Try signing in again.';
+  if(m==='social-unconfigured') return 'This copy of Moments has no social sign-in configured.';
+  if(m==='social-popup-blocked') return 'Your browser blocked the sign-in window. Allow pop-ups for this site and try again.';
+  if(m==='social-cancelled') return 'Sign-in cancelled. Nothing was changed.';
+  if(m==='social-needs-interaction') return 'That account needs you to sign in. Try again and complete the provider\'s window.';
+  if(m==='social-denied') return "That sign-in didn't complete. Try again, or use another method.";
+  if(m==='social-bad-token'||m==='social-timeout') return 'That sign-in could not be completed. Try again, or use another method.';
+  if(m==='social-same-provider') return 'Link two different providers — two accounts at the same company would not protect you from it.';
+  if(m==='oprf-unavailable'||m==='oprf-h2c-failed') return "This browser can't do the PIN calculation. Use a recovery code instead.";
   return 'Something went wrong. '+(m||'Please try again.');
 }
 
@@ -337,15 +466,19 @@ async function signupPasskey(){
     const prf=await vaultPrfSecret(cred.rawId);
 
     setLabel('Saving your backup…');
-    await vaultEnroll(keys.nsec, 'moments', await vaultKeysFromPrf(prf));
-
-    // Second factor, same identity, independent locator. If this fails the
-    // passkey enrollment still exists, so the account is recoverable — but say
-    // so rather than pretending the setup finished.
+    /* Both enrollments are independent writes to independent locators, so they
+       go out together rather than one after the other. Each is still verified
+       by reading it back. The passkey one must succeed; the recovery code is
+       allowed to fail without losing the account, since the passkey already
+       covers it — but we say so rather than pretend setup finished. */
     const code=vaultGenRecoveryCode();
-    let codeOk=true;
-    try{ await vaultEnroll(keys.nsec, 'moments', await vaultKeysFromCode(code)); }
-    catch(_){ codeOk=false; }
+    const [passkeyEk, codeEk]=await Promise.all([vaultKeysFromPrf(prf), vaultKeysFromCode(code)]);
+    const [passkeyRes, codeRes]=await Promise.allSettled([
+      vaultEnroll(keys.nsec, 'moments', passkeyEk),
+      vaultEnroll(keys.nsec, 'moments', codeEk),
+    ]);
+    if(passkeyRes.status==='rejected') throw passkeyRes.reason;
+    const codeOk=codeRes.status==='fulfilled';
 
     // Only now adopt the identity: a half-made account with no backup is
     // exactly the failure this feature exists to prevent.
@@ -363,6 +496,151 @@ async function signupPasskey(){
   }finally{
     if(btn){ btn.disabled=false; setLabel('⚡ Create with Face ID / Fingerprint'); }
   }
+}
+
+/* Signup with a social account: no key shown, no code to save, no passphrase.
+   A recovery code is still enrolled and offered, because a provider account can
+   be lost or closed — but it is not forced, which is the whole point. */
+async function signupSocial(provider){
+  const btn=document.getElementById('btn-social-'+provider);
+  const label=(SOCIAL_PROVIDERS[provider]||{}).label||provider;
+  const setLabel=t=>{ if(btn) btn.textContent=t; };
+  if(btn) btn.disabled=true;
+  vaultMsg('social-err','');
+  try{
+    setLabel('Waiting for '+label+'…');
+    const ident=await socialSignIn(provider);
+
+    /* Default to the two-provider pair. A single-provider vault is reachable
+       by the provider that issues the credential, so new accounts are not put
+       in that mode unless an operator has explicitly allowed it. */
+    let ek;
+    if(socialPairAvailable() && !socialSingleAllowed()){
+      const other=SOCIAL_PAIR.find(p=>p!==provider);
+      setLabel('Confirming with '+((SOCIAL_PROVIDERS[other]||{}).label||other)+'…');
+      // Usually resolves from an existing session without a second tap.
+      const identB=await socialSignInQuiet(other);
+      setLabel('Setting up your account…');
+      ek=await vaultKeysFromSocialPair(ident, identB);
+    } else {
+      setLabel('Setting up your account…');
+      ek=await vaultKeysFromSocial(ident, '');
+    }
+
+    // Already enrolled? Then this is a sign-in, not a signup.
+    const existing=await vaultReadEnrollment(ek);
+    if(existing){ vaultAdopt(existing); return; }
+
+    const keys=nostrGenerate();
+    await vaultEnroll(keys.nsec, 'moments', ek);
+    const code=vaultGenRecoveryCode();
+    let codeOk=true;
+    try{ await vaultEnroll(keys.nsec, 'moments', await vaultKeysFromCode(code)); }
+    catch(_){ codeOk=false; }
+
+    _keyGeneratedHere=true;
+    _nsec=keys.nsec; _npub=keys.npub;
+    const dec=bech32Decode(_nsec); _sk=dec?dec.bytes:null;
+    _vaultCreated=true;
+    _vaultRecoveryCode=codeOk?code:'';
+    _vaultCodeSaved=false;
+    const nsecEl=document.getElementById('show-nsec');
+    if(nsecEl){ nsecEl.textContent=_nsec; nsecEl.style.filter='blur(5px)'; }
+    if(codeOk) showRecoveryCodeStep(); else toNameStep();
+  }catch(err){
+    vaultMsg('social-err', vaultErrText(err), true);
+  }finally{
+    if(btn){ btn.disabled=false; setLabel('Continue with '+label); }
+  }
+}
+
+let _socialPending=null;   // first leg of a two-provider sign-in
+
+async function loginSocialPair(){
+  const btn=document.getElementById('btn-social-second');
+  const second=SOCIAL_PAIR.find(p=>!_socialPending || p!==_socialPending.provider);
+  const label=(SOCIAL_PROVIDERS[second]||{}).label||second;
+  if(btn){ btn.disabled=true; btn.textContent='Waiting for '+label+'…'; }
+  vaultMsg('social-login-err','');
+  try{
+    if(!_socialPending) throw new Error('social-bad-token');
+    const identB=await socialSignInQuiet(second);
+    const obj=await vaultReadEnrollment(await vaultKeysFromSocialPair(_socialPending, identB));
+    if(!obj){
+      vaultMsg('social-login-err', "Those two accounts aren't linked to a Moments account. Try another way in.", true);
+      return;
+    }
+    _socialPending=null;
+    vaultAdopt(obj);
+  }catch(err){
+    vaultMsg('social-login-err', vaultErrText(err), true);
+  }finally{
+    if(btn){ btn.disabled=false; btn.textContent='Continue with '+label; }
+  }
+}
+
+async function loginSocial(provider){
+  const btn=document.getElementById('btn-social-login-'+provider);
+  const label=(SOCIAL_PROVIDERS[provider]||{}).label||provider;
+  const setLabel=t=>{ if(btn) btn.textContent=t; };
+  if(btn) btn.disabled=true;
+  vaultMsg('social-login-err','');
+  try{
+    setLabel('Signing in with '+label+'…');
+    const ident=await socialSignInQuiet(provider);
+    setLabel('Finding your account…');
+    await vaultWaitForRelay(6000);
+    if(socialSingleAllowed()){
+      const obj=await vaultReadEnrollment(await vaultKeysFromSocial(ident, ''));
+      if(obj){ vaultAdopt(obj); return; }
+    }
+    // No single-provider vault. It may be a two-provider account, which needs
+    // the other leg before the key can be formed at all. Try that leg silently
+    // first — if the person already has a session there, signing in stays a
+    // single tap and they never see the second provider at all.
+    if(socialPairAvailable()){
+      _socialPending=ident;
+      const other=SOCIAL_PAIR.find(p=>p!==provider);
+      const otherLabel=(SOCIAL_PROVIDERS[other]||{}).label||other;
+      setLabel('Confirming with '+otherLabel+'…');
+      try{
+        const identB=await socialSignIn(other,{silent:true});
+        const paired=await vaultReadEnrollment(await vaultKeysFromSocialPair(ident, identB));
+        if(paired){ _socialPending=null; vaultAdopt(paired); return; }
+        vaultMsg('social-login-err', "Those accounts aren't linked to a Moments account. Try another way in.", true);
+        return;
+      }catch(err){
+        if((err&&err.message)!=='social-needs-interaction') throw err;
+        // Needs a real sign-in at the second provider — ask for it.
+      }
+      const sb=document.getElementById('btn-social-second');
+      if(sb){
+        sb.textContent='Continue with '+otherLabel;
+        sb.style.display='';
+      }
+      vaultMsg('social-login-err', 'One more tap: your account is protected by two providers, so no single company can reach your key.');
+      return;
+    }
+    vaultMsg('social-login-err', "That "+label+" account isn't linked to a Moments account yet. Create one, or use another way in.", true);
+  }catch(err){
+    vaultMsg('social-login-err', vaultErrText(err), true);
+  }finally{
+    if(btn){ btn.disabled=false; setLabel('Continue with '+label); }
+  }
+}
+
+async function addSocialFactor(provider, pin){
+  const ident=await socialSignIn(provider);
+  await vaultEnroll(_nsec, _keyGeneratedHere?'moments':'imported', await vaultKeysFromSocial(ident, pin||''));
+}
+
+/* Enroll the two-provider factor from an unlocked session. This is the one
+   that no single provider can open. */
+async function addSocialPairFactor(pin){
+  if(!socialPairAvailable()) throw new Error('social-unconfigured');
+  const a=await socialSignIn(SOCIAL_PAIR[0]);
+  const b=await socialSignIn(SOCIAL_PAIR[1]);
+  await vaultEnroll(_nsec, _keyGeneratedHere?'moments':'imported', await vaultKeysFromSocialPair(a, b, pin||''));
 }
 
 function showRecoveryCodeStep(){
@@ -435,6 +713,22 @@ async function loginRecoveryCode(){
   }finally{ if(btn) btn.disabled=false; }
 }
 
+async function loginPin(){
+  const h=document.getElementById('login-pin-handle'), pin=document.getElementById('login-pin');
+  const btn=document.getElementById('btn-pin-login');
+  if(btn){ btn.disabled=true; btn.textContent='Checking…'; }
+  vaultMsg('login-pin-err','');
+  try{
+    await vaultWaitForRelay(6000);
+    const obj=await vaultReadEnrollment(await vaultKeysFromPin(h?h.value:'', pin?pin.value:''));
+    if(!obj){ vaultMsg('login-pin-err','No account found for that handle and PIN.', true); return; }
+    if(pin) pin.value='';
+    vaultAdopt(obj);
+  }catch(err){
+    vaultMsg('login-pin-err', vaultErrText(err), true);
+  }finally{ if(btn){ btn.disabled=false; btn.textContent='Unlock \u2192'; } }
+}
+
 async function loginPhrase(){
   const h=document.getElementById('login-handle'), p=document.getElementById('login-phrase');
   const btn=document.getElementById('btn-phrase-login');
@@ -468,21 +762,101 @@ async function addPhraseFactor(handle, phrase){
   if(!s.ok) throw new Error(s.why);
   await vaultEnroll(_nsec, _keyGeneratedHere?'moments':'imported', await vaultKeysFromPhrase(handle, phrase));
 }
+async function addPinFactor(handle, pin){
+  const s=vaultPinStrength(pin);
+  if(!s.ok) throw new Error(s.why);
+  if(!vaultNormalizeHandle(handle)) throw new Error('handle-required');
+  await vaultEnroll(_nsec, _keyGeneratedHere?'moments':'imported', await vaultKeysFromPin(handle, pin));
+}
 async function addCodeFactor(){
   const code=vaultGenRecoveryCode();
   await vaultEnroll(_nsec, _keyGeneratedHere?'moments':'imported', await vaultKeysFromCode(code));
   return code;
 }
 
+/* ── Login method chooser ──
+   Only one method is on screen at a time. Showing all of them at once made the
+   login modal a wall of five forms with three competing primary buttons. */
+const LOGIN_METHODS=['code','pin','phrase','nsec'];
+function pickLogin(method){
+  if(!LOGIN_METHODS.includes(method)) return;
+  ['btn-passkey-login','social-login-or','btn-social-login-google','btn-social-second'].forEach(id=>{
+    const el=document.getElementById(id); if(el) el.style.display='none';
+  });
+  vaultMsg('passkey-login-err',''); vaultMsg('social-login-err','');
+  const ch=document.getElementById('login-chooser'); if(ch) ch.style.display='none';
+  LOGIN_METHODS.forEach(m=>{
+    const el=document.getElementById('lm-'+m);
+    if(el) el.style.display = m===method ? '' : 'none';
+  });
+  // Focus the first input so a chosen method is immediately usable, but never
+  // on touch, where it springs the keyboard over the form just opened.
+  // Synchronously, not on a timer: a deferred focus can land after the person
+  // (or a test) has already started typing in a different field and snatch it.
+  try{
+    if(!matchMedia('(hover: none)').matches){
+      const inp=document.querySelector('#lm-'+method+' input:not([type=file])');
+      if(inp) inp.focus();
+    }
+  }catch(_){}
+}
+function backToChooser(){
+  LOGIN_METHODS.forEach(m=>{
+    const el=document.getElementById('lm-'+m); if(el) el.style.display='none';
+  });
+  _socialPending=null;
+  const sb=document.getElementById('btn-social-second'); if(sb) sb.style.display='none';
+  const ch=document.getElementById('login-chooser'); if(ch) ch.style.display='';
+  const pk=document.getElementById('btn-passkey-login');
+  if(pk && vaultSupported()) pk.style.display='';
+  if(socialAnyAvailable() && vaultPinAvailable()){
+    ['social-login-or','btn-social-login-google'].forEach(id=>{
+      const el=document.getElementById(id); if(el) el.style.display='';
+    });
+  }
+  ['login-code-err','login-pin-err','login-phrase-err','passkey-login-err','social-login-err'].forEach(id=>vaultMsg(id,''));
+}
+
 /* Reveal the passkey paths only where they can actually work; everywhere else
    the recovery-code and moment-key paths are left exactly as they are. */
+/* Opening a sign-in screen is a strong signal that a vault read or write is
+   seconds away. Connecting now means the relay sockets are usually already up
+   by the time they are needed, instead of the user waiting on TCP and TLS
+   after they have tapped. Safe to call repeatedly — connect() skips live
+   sockets. */
+function vaultWarmRelays(){
+  try{ Relay.connect(); }catch(_){}
+}
+
 function vaultInitUi(){
+  if(vaultPinAvailable()){
+    const el=document.getElementById('pick-pin'); if(el) el.style.display='';
+  }
+  // Social needs BOTH a configured provider and the OPRF servers: without the
+  // servers the key would have to come from the token itself, which is public.
+  if(socialAnyAvailable() && vaultPinAvailable()){
+    Object.keys(SOCIAL_PROVIDERS).filter(socialAvailable).forEach(p=>{
+      ['btn-social-'+p,'btn-social-login-'+p].forEach(id=>{
+        const el=document.getElementById(id); if(el) el.style.display='';
+      });
+    });
+    ['social-or','social-login-or'].forEach(id=>{
+      const el=document.getElementById(id); if(el) el.style.display='';
+    });
+    // Say up front that signup takes a second tap, rather than surprising
+    // someone with another provider's window mid-flow.
+    if(socialPairAvailable() && !socialSingleAllowed()){
+      const n=document.getElementById('social-pair-note'); if(n) n.style.display='';
+    }
+  }
   if(!vaultSupported()) return;
-  ['btn-passkey','passkey-or','btn-passkey-login','passkey-login-or'].forEach(id=>{
+  ['btn-passkey','passkey-or','btn-passkey-login','login-chooser-or'].forEach(id=>{
     const el=document.getElementById(id); if(el) el.style.display='';
   });
   // With a one-tap path available, generating a key to copy down by hand is the
-  // fallback, not the headline.
+  // fallback, not the headline — so swap which pitch the screen leads with too.
   const gen=document.getElementById('btn-gen');
   if(gen){ gen.className='btn-ghost'; gen.textContent='Generate a key I save myself'; }
+  const pp=document.getElementById('passkey-pitch'); if(pp) pp.style.display='';
+  const kp=document.getElementById('key-pitch'); if(kp) kp.style.display='none';
 }

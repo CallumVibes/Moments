@@ -53,7 +53,10 @@ none of them involves an account on anybody's server.
 
 | | What you hold | Works on a new device | Notes |
 |---|---|---|---|
+| **Google + Microsoft** | Nothing at all | Always | Usually **one tap**. **No single company can reach your key.** The default |
+| **Continue with Google** | Nothing at all | Always | One tap, but Google *could* reach your key. Off unless an operator enables it |
 | **Passkey** | Face ID / fingerprint | Only if your passkey syncs *and* carries its PRF secret | One tap. Not guaranteed — see below |
+| **Handle + PIN** | 6+ digits | Always, while the PIN servers are up | Needs two OPRF servers — see below |
 | **Recovery code** | 26 characters, ~125 bits | Always | Generated at signup; save it |
 | **Handle + passphrase** | Something you remember | Always | Salted with your handle |
 | **Moment key (nsec)** | The raw key | Always | The original path, unchanged |
@@ -79,18 +82,207 @@ key, relays cannot tell that two enrollments belong to one person, and cannot
 link either to the npub it restores. There is nothing to enumerate — finding a
 vault requires already knowing the factor that derives its locator.
 
-### Why not "sign in with Google"?
+### "Continue with Google" — what it does and does not protect
 
-Because it cannot be done without custody. If the only thing you supply is an
-OAuth token, then whoever validates that token and holds the blob can decrypt
-it — there is no secret left for you to hold. A provider login could *locate*
-an account; it can never be the key. So Moments asks you to hold the smallest
-possible thing instead: a passkey your phone already syncs, or a code.
+This is the easiest way in: tap one button, no key, no code, nothing to
+remember, on any device. Here is exactly what it is worth.
 
-(For the record: Proton has no third-party auth API, and Discord's OAuth has
-nowhere to store a blob at all. Google Drive's app-data folder would work, but
-its redirect URIs are per-host, which would silently break every self-hosted
-copy.)
+**Your key is not in your Google account, and Google cannot passively read
+it.** The encrypted vault lives on relays. The key that opens it is not in the
+token and is not derivable from it — which matters, because the `sub` claim a
+Google login yields is an *identifier, not a secret*: it is stable and handed
+to every app you authorize. A design that derived the key from `sub` would let
+anyone who learns your Google user ID open your vault. So instead the key comes
+from the two OPRF servers, which apply their secret only on proof of a fresh
+login.
+
+**But Google issues that proof.** Google can mint an ID token for any of its
+own users, present it, and obtain the key. No arrangement of storage or
+encryption changes this: *any lock whose only key is "can prove you are her to
+Google" is a lock Google can open.* The same is true of anyone who takes over
+the Google account.
+
+What the OPRF buys is the difference between Google **having** your key and
+Google having to **go and take** it — a deliberate, targeted act that mints a
+token for a named user and leaves a record on two independent third-party
+servers. Passive access becomes an active attack. That is a real improvement,
+and it is not the same as end-to-end encryption. Moments does not claim it is.
+
+### Closing the gap completely: link two providers
+
+A provider can always mint a token for its own user. It cannot mint another
+company's signature. So linking **two independent providers** removes the
+problem entirely:
+
+```
+root = KDF( OPRF_A(both identities, proved to Google)
+          ‖ OPRF_B(both identities, proved to Microsoft) )
+```
+
+Each OPRF server is addressed under a *different* provider's tag, and answers
+only on a proof matching that tag. Google can mint a Google token and satisfy
+the first server; it cannot satisfy the second, so the root is never formed.
+Microsoft is in the same position. Neither company — nor one OPRF operator, nor
+a relay — can reach the key.
+
+This costs the user nothing to remember, and usually nothing extra to do: the
+second provider is asked with `prompt=none` first, so if the person already has
+a session there it resolves silently and they never see it. Signing in is one
+tap, no secrets, no backups, and it works on a brand-new device with nothing
+saved. Only when the second provider has no session does it ask for a second
+tap, and the suite covers both paths. It is the recommended mode,
+and it is what `test/no-single-provider.test.mjs` exists to prove — that suite
+plays Google at full strength (minting tokens for any user, knowing both public
+`sub` values, reaching both servers) and asserts it still cannot derive the key.
+
+Two accounts at the *same* provider are refused, since that would leave that
+one company able to mint both halves.
+
+**A PIN can be added on top of either mode**, which also defeats a provider
+that mints a token, since it does not know the PIN and the OPRF servers
+rate-limit guesses.
+
+This is the default: new social accounts are enrolled as a pair, and
+single-provider sign-in has to be switched on deliberately
+(`allowSingleProvider`), because that mode is reachable by the provider.
+
+### What works with no setup at all
+
+The passkey path needs **nothing configured** — no OAuth clients, no servers,
+no deployment. It is live in the build as committed: one tap on Face ID or a
+fingerprint, nothing typed, and the nsec leaves the browser only as ciphertext.
+Google is not involved in it at any point, so there is nothing for Google to
+see. `npm run test:shipped` asserts exactly this against the committed file
+with its config untouched: the server-backed buttons stay hidden, signing up
+costs one tap, and then — with the saved session and every cached item deleted
+through the app's own storage layer — **the passkey alone signs the person back
+in**, no code and no key, straight from the relay vault. A recovery code is
+checked separately on a genuinely fresh profile.
+
+The gap that remains is narrow and specific: the passkey test keeps the same
+authenticator, which is what a synced passkey is, but PRF surviving a sync to
+*different hardware* cannot be emulated (Chrome's virtual authenticator exposes
+no PRF material over CDP), so that case still needs real devices.
+
+The Google and PIN paths are the ones that need deploying, because they need
+servers to hold key material. Everything below about them is about turning
+those on.
+
+### Has this actually been run?
+
+Yes, end to end, in a real browser — see `test/live-login.e2e.mjs`, which runs
+in CI. A real OIDC provider performs a real popup navigation and redirect, the
+app really postMessages the token back to its opener, two real OPRF servers
+really fetch the JWKS and verify the signature, and the vault really goes to a
+real relay. The user side is **one click and nothing typed**. Then a brand-new browser
+profile, **one click**, and the same identity comes back — asserted exactly, as
+a click count. With the second provider's session removed, the suite also
+covers the fallback asking for the extra tap.
+
+The one thing not real is the issuer's domain: signing in as an actual Google
+user needs Google-registered OAuth credentials and a human at a consent
+screen. `test/live-providers.test.mjs` covers everything checkable against the real
+Google and Microsoft endpoints without them: their live discovery documents are
+fetched and every hardcoded value is asserted against them — issuer strings,
+the authorize URLs users are sent to, the JWKS URLs the server derives, that
+`id_token` and `fragment` are still offered (the whole client-side flow depends
+on both), that RS256 is still signed with, and that every published key imports
+through the verifier's own code path. Google's own metadata also confirms the
+fact this design turns on: `subject_types_supported` is `["public"]`, so `sub`
+really is an identifier shared across every app and not a secret. If any of
+that ever changes, the suite fails rather than the integration breaking
+quietly in production.
+
+### Turning it on
+
+Everything is off until configured, and configuring it is one line — the
+`moments-config` meta tag at the top of `index.html`:
+
+```html
+<meta name="moments-config" content='{
+  "oprfServers": ["https://oprf-a.example", "https://oprf-b.example"],
+  "providers": {"google": "...apps.googleusercontent.com", "microsoft": "..."},
+  "allowSingleProvider": false
+}'/>
+```
+
+Only `https` endpoints are accepted, so a misconfigured plaintext endpoint
+cannot silently carry proofs in the clear. The two OPRF servers must be run by
+**different operators** — see [server/README.md](server/README.md).
+
+Step-by-step, including the OAuth console settings and how to confirm it with
+a real account: **[SETUP.md](SETUP.md)**.
+
+Check a deployment before trusting it, and get the tag to paste:
+
+```sh
+npm run doctor -- https://oprf-a.example https://oprf-b.example   --google=...apps.googleusercontent.com --microsoft=...
+```
+
+It verifies the running servers rather than assuming: that they are reachable,
+that they **hold different keys** (identical output means one operator holds
+both halves), that keys are per-account rather than a global oracle, that
+unproven social requests are refused, and that CORS will not block the browser.
+It refuses to print a config if any of that fails.
+
+For most people — someone who would otherwise lose the account outright — a key
+protected by their Google account, with its 2FA and recovery flows, is far
+safer than a text file they will lose. Pick the row of the table that matches
+what you actually worry about.
+
+(On the others: Proton has no third-party auth API. Discord works the same way
+as Google here, since the blob goes on relays rather than at the provider.
+Redirect URIs are per-origin, so self-hosted copies need their own client ID —
+`SOCIAL_PROVIDERS` is empty by default and the buttons stay hidden until it is
+filled in.)
+
+### How a 6-digit PIN can possibly be safe
+
+A PIN has about 20 bits of entropy, and no amount of local stretching fixes
+that — anyone holding the ciphertext just tries all million. A PIN is safe only
+if guessing requires asking someone who can refuse.
+
+So the PIN is stretched by an **Oblivious PRF**. Your device maps the PIN to a
+curve point, blinds it with a fresh random scalar, and asks a server to apply
+its secret key:
+
+```
+you:     P = hash_to_curve(pin)      B = r·P      ← r random, fresh each time
+server:  E = k·B                                  ← k never leaves the server
+you:     N = r⁻¹·E = k·P                          ← your stretched PIN
+```
+
+The server sees only `B`, a uniformly random point. It cannot learn your PIN,
+cannot link two of your requests, and cannot compute the answer for a PIN it was
+not asked about. Guessing now means making a request per guess — and the server
+rate-limits those, which is what makes 20 bits enough.
+
+**This needs two servers run by different operators.** One operator alone could
+brute-force every PIN: knowing `k`, it could derive each candidate's locator
+itself and fetch the blob from a public relay, offline and unthrottled. Folding
+two independent keys together removes that:
+
+```
+root = KDF(k_A·P ‖ k_B·P)
+```
+
+Neither operator alone can compute the root. **The safety of a PIN therefore
+rests on those two operators not colluding** — and two endpoints on one
+provider's infrastructure are one operator wearing two hats. If no two servers
+are configured, Moments hides the PIN option entirely rather than offering a
+weaker version of it. See [server/README.md](server/README.md).
+
+The trade-offs, stated plainly:
+
+- **A PIN adds a liveness dependency** the other factors do not have. If either
+  server is down you cannot unlock with a PIN; if either loses its key, every
+  PIN enrollment is dead.
+- **A known handle can be locked out on purpose.** Rate limiting has to count
+  attempts against something, and that something is derived from your handle —
+  which is guessable. Anyone can spend your attempt budget and keep your PIN
+  unlock unavailable until the window decays.
+
+Both are reasons a PIN is never your only recovery factor.
 
 ### The passkey caveat, stated plainly
 
@@ -109,7 +301,7 @@ The app still ships as a single self-contained `index.html` — but that file is
 now generated from `src/`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```sh
-npm run build   # src/ -> index.html (and re-pins the CSP hashes)
+npm run build   # src/ -> index.html (minifies, and re-pins the CSP hashes)
 ```
 
 **Locally:** open `index.html` in a browser. (Some browsers restrict camera or download APIs on `file://`; serving over `http` avoids that — e.g. `python3 -m http.server` then open the printed URL.)
@@ -130,6 +322,28 @@ Moments uses real cryptography, but it makes deliberate tradeoffs in favor of si
 - **Durability is not guaranteed.** Media lives on free, public Blossom servers and Nostr relays, which may prune or drop old data at any time. Moments is not a backup or an archive. Keep your own copies of anything you care about.
 - **Password handling.** Network passwords are never carried in invite URLs, and ownership of a network's password is locked to its verified original signer.
 - **Metadata.** Relays can see the opaque network tag, event timing, and sizes of encrypted blobs, even though they cannot read content.
+- **A recovery factor is a credential.** Anyone holding your recovery code — or your handle and PIN, or handle and passphrase — can take over the account, and you cannot revoke a factor remotely. Enroll only what you can keep private.
+- **Single-provider social sign-in trusts that provider.** With "Continue with
+  Google" alone, Google can obtain your key if it chooses to, because it issues
+  the only credential involved. Linking a second provider removes this, and so
+  does adding a PIN. The non-social factors involve neither party.
+- **Unanimous OPRF collusion breaks a social pair, and always will.** Each leg
+  goes to every configured server, so it takes *all* the operators rather than
+  any two. But the limit is not fixable by better engineering. If the user
+  supplies no secret and recovery must work on a brand-new device, the key is
+  by definition a function of the provider identities and public data — and the
+  operators collectively hold every OPRF key, so they can evaluate any input
+  offline, with no proof and no rate limit. They *are* the oracle.
+  `test/no-single-provider.test.mjs` demonstrates the coalition succeeding,
+  rather than leaving it as a caveat, and demonstrates the only thing that
+  stops it: a PIN the servers never see.
+- **OPRF keys are per-account.** A server derives its scalar from its master
+  secret *and* the account's tag, so it is never an oracle that will apply one
+  global key to any point it is handed. Without this, anyone holding a valid
+  account of their own could have a victim's input evaluated under their own
+  tag — which would break social sign-in outright, since `sub` is public, and
+  would let a victim's PIN rate limit be bypassed.
+- **PIN servers see a rate-limit tag.** To count attempts, each OPRF server receives an opaque hash of your handle. It never sees your handle, your PIN, or your npub, but it can tell that *some* account is being unlocked, and how often. That is the minimum a lockout requires.
 
 This software is provided "as is", without warranty of any kind (see [LICENSE](LICENSE)). It has not been independently audited. Do not rely on it for high-stakes confidentiality.
 
@@ -138,7 +352,8 @@ This software is provided "as is", without warranty of any kind (see [LICENSE](L
 ## Tech notes
 
 - Pure client-side JavaScript, no framework, no build-time dependency resolution — libraries are bundled inline directly in `index.html`, which is assembled from `src/` by `scripts/build.mjs` (a ~60-line Node script with no dependencies).
-- Recovery factors use PBKDF2-SHA256 (600k iterations) for passphrases, HKDF-SHA256 for key separation, and the WebAuthn `prf` extension for passkeys.
+- Recovery factors use PBKDF2-SHA256 (600k iterations) for passphrases, HKDF-SHA256 for key separation, the WebAuthn `prf` extension for passkeys, and a two-server secp256k1 OPRF for PINs.
+- The OPRF hashes to the curve by try-and-increment on the audited library's own point decompression, rather than a hand-rolled SSWU map. The vendored `@noble/curves` bundle carries exactly one modification: its export object additionally exposes the curve object, so the point arithmetic the OPRF needs is reachable. No library logic is changed.
 - Cryptography uses the audited [`@noble/curves`](https://github.com/paulmillr/noble-curves), [`@noble/hashes`](https://github.com/paulmillr/noble-hashes), and [`@scure/base`](https://github.com/paulmillr/scure-base) libraries for secp256k1/Schnorr signing, hashing, and encoding, alongside the Web Crypto API for AES-256-GCM and HKDF.
 - QR generation and scanning are built in (scanning uses `jsQR`, loaded on demand).
 - Designed mobile-first and tested on real Android devices (Pixel, Samsung; Brave and Chrome); installable as a PWA via "Add to Home Screen".
